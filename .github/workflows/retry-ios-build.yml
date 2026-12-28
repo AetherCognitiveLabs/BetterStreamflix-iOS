@@ -1,0 +1,71 @@
+name: Retry iOS builder after runner acquisition failure
+
+on:
+  workflow_run:
+    workflows: ["BetterStreamflix iOS unsigned IPA builder"]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  retry-runner-acquisition-failure:
+    name: Retry only when no macOS runner was acquired
+    runs-on: ubuntu-latest
+    # Hosted-runner acquisition timeouts surface as a failure with zero job steps.
+    # Manual cancellations are intentionally not requeued.
+    if: ${{ github.event.workflow_run.conclusion == 'failure' }}
+    steps:
+      - name: Requeue zero-step runner acquisition failures
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+
+          run_id = os.environ["RUN_ID"]
+          attempt = int(os.environ.get("RUN_ATTEMPT") or "1")
+          repo = "AetherCognitiveLabs/BetterStreamflix-iOS"
+          headers = {
+              "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "BetterStreamflix-iOS-CI",
+          }
+
+          def request(method, path):
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}{path}",
+                  data=(b"{}" if method == "POST" else None),
+                  headers=headers,
+                  method=method,
+              )
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  raw = response.read()
+                  return response.status, json.loads(raw) if raw else {}
+
+          _, jobs_payload = request("GET", f"/actions/runs/{run_id}/jobs")
+          jobs = [
+              job for job in jobs_payload.get("jobs", [])
+              if job.get("name") == "Build unsigned IPA on macOS"
+          ]
+          zero_step_acquisition_failure = bool(jobs) and all(
+              not job.get("runner_name") and not job.get("steps")
+              for job in jobs
+          )
+
+          if not zero_step_acquisition_failure:
+              print("Build reached a runner; not retrying automatically.")
+              raise SystemExit(0)
+          if attempt >= 5:
+              print(f"Run {run_id} already reached attempt {attempt}; not retrying again.")
+              raise SystemExit(0)
+
+          status, _ = request("POST", f"/actions/runs/{run_id}/rerun-failed-jobs")
+          print(f"Requeued run {run_id} after hosted-runner acquisition failure (attempt {attempt + 1}, API {status}).")
+          PY
